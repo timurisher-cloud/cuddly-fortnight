@@ -289,17 +289,30 @@ def _available_ram_mb() -> int:
     return -1
 
 
-def _has_nvidia_gpu() -> bool:
-    """Return True if an NVIDIA GPU device is exposed in this environment."""
-    if os.path.exists("/dev/nvidia0"):
-        return True
+def _detect_nvidia_gpus() -> list[int]:
+    """Return list of NVIDIA GPU indices exposed in this environment."""
     nvsmi = shutil.which("nvidia-smi")
     if nvsmi:
         try:
-            return subprocess.run([nvsmi, "-L"], capture_output=True, timeout=3).returncode == 0
+            res = subprocess.run([nvsmi, "-L"], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                lines = [ln for ln in res.stdout.splitlines() if ln.strip().startswith("GPU ")]
+                if lines:
+                    return list(range(len(lines)))
         except Exception:
             pass
-    return False
+    ids = []
+    for i in range(16):
+        if os.path.exists(f"/dev/nvidia{i}"):
+            ids.append(i)
+        else:
+            break
+    return ids
+
+
+def _has_nvidia_gpu() -> bool:
+    """Return True if an NVIDIA GPU device is exposed in this environment."""
+    return len(_detect_nvidia_gpus()) > 0
 
 
 class _PipeServer:
@@ -561,6 +574,7 @@ class FahhMidi:
         on_progress: Optional[Callable[[float, int, int], None]] = None,
         timeout_s: float = 120,
         stall_timeout_s: Optional[float] = None,
+        gpu_id: Optional[int] = None,
     ):
         self.explicit_url = url or os.environ.get("FAHH_MIDI_URL")
         self.headless = headless
@@ -580,6 +594,7 @@ class FahhMidi:
         self._prog_total = 0
         self._midi_source: Optional[tuple[str, Any]] = None
         self._gpu_enabled: bool = (os.environ.get("FAHH_GPU") == "1")
+        self.gpu_id: Optional[int] = gpu_id
 
     def __enter__(self) -> "FahhMidi":
         return self.start()
@@ -597,28 +612,31 @@ class FahhMidi:
             "--disable-backgrounding-occluded-windows",
             "--mute-audio",
         ]
+        launch_env = None
         if self._gpu_enabled:
+            angle_backend = os.environ.get("FAHH_ANGLE_BACKEND", "gl-egl")
             launch_args.extend([
                 "--enable-gpu",
                 "--ignore-gpu-blocklist",
                 "--use-gl=angle",
-                "--use-angle=vulkan",
-                "--enable-features=Vulkan",
+                f"--use-angle={angle_backend}",
             ])
+            if self.gpu_id is not None:
+                launch_env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(self.gpu_id)}
         if self.channel:
-            return self._pw.chromium.launch(headless=self.headless, channel=self.channel, args=launch_args)
+            return self._pw.chromium.launch(headless=self.headless, channel=self.channel, args=launch_args, env=launch_env)
 
         bundled_exe = getattr(self._pw.chromium, "executable_path", None)
         if bundled_exe and Path(bundled_exe).exists():
-            return self._pw.chromium.launch(headless=self.headless, args=launch_args)
+            return self._pw.chromium.launch(headless=self.headless, args=launch_args, env=launch_env)
 
         # Fallback cleanly to system Chrome / Edge when Playwright's bundled browser is absent (e.g., local Windows dev)
         for cand_channel in ("chrome", "msedge"):
             try:
-                return self._pw.chromium.launch(headless=self.headless, channel=cand_channel, args=launch_args)
+                return self._pw.chromium.launch(headless=self.headless, channel=cand_channel, args=launch_args, env=launch_env)
             except Exception:
                 continue
-        return self._pw.chromium.launch(headless=self.headless, args=launch_args)
+        return self._pw.chromium.launch(headless=self.headless, args=launch_args, env=launch_env)
 
     def start(self) -> "FahhMidi":
         if sync_playwright is None:
@@ -820,6 +838,12 @@ class FahhMidi:
         eff_workers = max(1, int(eff_workers))
 
         if eff_workers > 1 and start_frame is None and end_frame is None and self._midi_source is not None:
+            video_patch: dict[str, Any] = {"fps": fps_i, "width": w, "height": h}
+            if lead_in is not None:
+                video_patch["leadInSeconds"] = lead_in
+            if tail_out is not None:
+                video_patch["tailOutSeconds"] = tail_out
+            self.update({"video": video_patch})
             manifest = self.api("getSyncManifest")
             total_frames = int(((manifest.get("video") or {}).get("totalFrames")) or 0)
             if total_frames >= eff_workers * 60:
@@ -1034,6 +1058,29 @@ class FahhMidi:
         )
 
         def _worker(idx: int, sf: int, ef: int, cpath: Path) -> dict[str, Any]:
+            if idx == 0:
+                return self.render_mp4_lossless(
+                    cpath,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    crf=crf,
+                    preset=preset,
+                    lead_in=lead_in,
+                    tail_out=tail_out,
+                    start_frame=sf,
+                    end_frame=ef,
+                    write_manifest=False,
+                    log_interval_s=log_interval_s,
+                    log_label=f"{log_label}-w{idx}",
+                    stall_timeout_s=stall_timeout_s,
+                    stop_check=stop_check,
+                    workers=1,
+                    pixel_format=pixel_format,
+                    ffmpeg_threads=ff_threads,
+                )
+            gpus = _detect_nvidia_gpus() if self._gpu_enabled else []
+            w_gpu = self.gpu_id if self.gpu_id is not None else (gpus[idx % len(gpus)] if gpus else None)
             with FahhMidi(
                 url=self.explicit_url,
                 headless=self.headless,
@@ -1041,6 +1088,7 @@ class FahhMidi:
                 viewport=self.viewport,
                 timeout_s=self.timeout_ms / 1000.0,
                 stall_timeout_s=self.stall_timeout_s,
+                gpu_id=w_gpu,
             ) as wfm:
                 kind, val = midi_src
                 if kind == "file":
@@ -1072,11 +1120,14 @@ class FahhMidi:
                 )
 
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            # Run chunk 0 on the calling thread (Playwright sync API is thread-affine), chunks 1..N-1 in worker threads
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers - 1)) as pool:
                 futs = [
                     pool.submit(_worker, i, sf, ef, cp)
                     for i, ((sf, ef), cp) in enumerate(zip(chunk_ranges, chunk_paths))
+                    if i > 0
                 ]
+                _worker(0, chunk_ranges[0][0], chunk_ranges[0][1], chunk_paths[0])
                 for f in futs:
                     f.result()
             probe = concat_mp4_chunks(
